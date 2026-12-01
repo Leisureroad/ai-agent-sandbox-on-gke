@@ -64,7 +64,7 @@ OpenClaw 被拆成两部分：
 | **空闲自动挂起**（默认 30s） | **网关插件**（`idle-suspender.ts`） | Substrate v1.0 **没有**空闲超时 / TTL 配置，只提供挂起 API；官方文档的表述是“由用户或上层系统在 actor 空闲时请求挂起”。actor 在沙箱里没有 ateapi 凭证，不能自己挂起，所以由持有凭证、也最清楚会话活跃度的网关来做 |
 | 同步挂起（快照写入 GCS 才算完成） | **网关插件**（调用时加 `--mode=sync`） | Substrate 默认异步挂起，见 11.5 |
 | 会话 → actor 路由、新用户自动建 actor | **网关插件**（`actor-router.ts`、`reply_dispatch` 兜底） | 按飞书私聊 SenderId / 群 ID 哈希出 `conv-<hash>` |
-| actor 被删后自动重建、CRASHED 后自动 revert | **网关插件**（`acp-runtime.ts`、`actor-provisioner.ts`） | 见 14.1 第 10、13 条 |
+| actor 被删后自动重建、CRASHED 后自动 revert | **网关插件**（`acp-runtime.ts`、`actor-provisioner.ts`） | 见 14.5 第 10、13 条 |
 | Worker 扩缩容、节点预热、Churn | **控制台内置控制器**（`dashboard2/autoscaler.mjs`） | Substrate v1.0 的 WorkerPool 只暴露 `/scale`，没有内置 autoscaler |
 
 > [!NOTE]
@@ -326,7 +326,12 @@ kubectl -n ate-system rollout status deploy/atenet-router
 ```
 
 > [!WARNING]
-> 重新运行 `ate-setup deploy` 会覆盖这个补丁，之后需要再打一次。
+> 这是直接修改 Deployment 的补丁。**任何 `ate-setup deploy`（包括 Substrate 升级流程中的 `deploy atenet` / `deploy ate-system`）都会覆盖它**，之后需要再打一次，并确认参数还在：
+>
+> ```bash
+> kubectl -n ate-system get deploy atenet-router \
+>   -o jsonpath='{.spec.template.spec.containers[0].args}' | tr ',' '\n' | grep parked-request-budget
+> ```
 
 ---
 
@@ -399,7 +404,7 @@ kubectl -n openclaw create secret generic openclaw-feishu \
 
 ## 9. 第六步：构建镜像
 
-所有镜像都用 Cloud Build 构建。OpenClaw 版本通过 `_OPENCLAW_IMAGE`（按 digest 固定）选择，**网关和 actor 必须用同一个**；推荐 **2026.8.2**（快照约 70 MB，见 14.4）。
+所有镜像都用 Cloud Build 构建。OpenClaw 版本通过 `_OPENCLAW_IMAGE`（按 digest 固定）选择，**网关和 actor 必须用同一个**；推荐 **2026.8.2**（快照约 70 MB，见 14.3）。
 
 ```bash
 cd $WORK/openclaw-demo
@@ -448,7 +453,7 @@ TEMPLATE_ONLY=true OPENCLAW_VERSION=2026.8.2 STORAGE=local ./deploy.sh
 2. 创建命名空间 `openclaw`（打上 `ate.dev/api-access=true` 标签）和密钥
 3. 创建 **atespace** `openclaw-demo`，并通过 access policy 把 `editor` 角色授予网关和控制台的 SA
 4. 创建 golden **ActorTemplate**（Filestore 模式为 `openclaw-agent-warm-fs6-v8`，本地存储模式及 churn 压测为 `openclaw-agent-warm2-v8`）：
-   - `wakeupProbe: GET :8079/, timeout 900s`：actor 镜像的 entrypoint 在 OpenClaw `/readyz` 通过后，先在沙箱内跑一次本地预热对话，再启动 `wakeup.mjs` 打开 8079 端口；`wakeup.mjs` 在每次唤醒时补齐引导文件并创建 `files/` 软链接，且始终返回就绪。golden 因此包含**完整初始化后的 agent 运行时**，新用户首轮不用再等约 40 秒的懒加载（详见 14.3）
+   - `wakeupProbe: GET :8079/, timeout 900s`：actor 镜像的 entrypoint 在 OpenClaw `/readyz` 通过后，先在沙箱内跑一次本地预热对话，再启动 `wakeup.mjs` 打开 8079 端口；`wakeup.mjs` 在每次唤醒时补齐引导文件并创建 `files/` 软链接，且始终返回就绪。golden 因此包含**完整初始化后的 agent 运行时**，新用户首轮不用再等约 40 秒的懒加载（详见 14.2）
    - `preferredFidelity: SNAPSHOT_FIDELITY_MEMORY`：连同进程内存一起快照，唤醒后直接接着对话
    - 资源：1 vCPU / 2.5 GiB
 5. 部署 **Gateway**（OpenClaw + substrate 插件 + Envoy mTLS sidecar）和 **Dashboard**（含 LoadBalancer）
@@ -686,85 +691,122 @@ curl -s http://$IP/api/state | jq '.autoscaler | {active, waiting, desired, repl
 
 ## 14. 优化方案汇总
 
-下表汇总了 POC 过程中遇到的全部问题及最终方案，可以直接作为实施检查表。
+本节先列**让沙箱唤醒、启动更快的优化**（14.1），再给出定位瓶颈的分析过程（14.2、14.3）。POC 中遇到的错误及修复放在最后（14.5），可以直接作为实施检查表。
 
-### 14.1 稳定性与正确性
+### 14.1 唤醒与启动提速
 
-| # | 问题 / 现象 | 根因 | 方案（已内置于代码包） |
+**效果一览**（OpenClaw 2026.8.2，gVisor，n2d-standard-8 Worker 节点；明细见第 15 节）：
+
+| 场景 | 优化前 | 优化后 |
+|---|---|---|
+| 新用户首轮对话 | 约 49 s（golden 抓在懒加载之前） | **约 12 s**（预热 golden，节点已缓存） |
+| 老用户唤醒，命中节点本地快照 | 2.0 s（2026.11） | **0.3 s**（另加 Filestore 挂载约 3.1 s） |
+| 老用户唤醒，从 GCS 下载快照 | 15.4 s（2026.11，快照 339 MB） | **7.2 s**（快照 69 MB） |
+| 挂起（checkpoint） | 7.3 s | **0.3 s** |
+| 新节点上第一次唤醒 | 约 60 s（镜像解压约 45 s） | **约 2 s**（节点已预热） |
+| 冷节点上的第一个请求 | 等 5 s 后返回 504 | 等待最长 180 s，正常回复 |
+
+#### A. 快照与 golden：让沙箱“热启动”
+
+| # | 优化 | 做法 | 效果 |
+|---|---|---|---|
+| 1 | **内存级快照** | ActorTemplate 设 `preferredFidelity: SNAPSHOT_FIDELITY_MEMORY`，进程内存和文件系统一起存快照 | 唤醒后进程直接续跑，不重新启动 OpenClaw（gVisor 中冷启动约 240 s） |
+| 2 | **golden 在完全就绪后才抓** | 模板加 `wakeupProbe: GET :8079/`，超时 900 s | golden 不会抓在 OpenClaw 启动到一半，新用户第一条消息不再返回 503 |
+| 3 | **预热 golden** | `build/actor/entrypoint.sh`：`/readyz` 通过后，先在沙箱内对 `127.0.0.1` 发一次本地对话，完成 agent 运行时的懒加载，再打开 8079 端口通过探针 | 新用户首轮从约 49 s 降到**约 12 s**（分析见 14.2） |
+| 4 | **精简 actor 插件** | `build/actor/openclaw.json` 设 `plugins.allow: ["google", "memory-core", "web-readability"]` | 运行时加载的插件从 14 个降到 1 个，快照小约 6%，挂起从 17.9 s 降到 15.9 s |
+| 5 | **改用 OpenClaw 2026.8.2** | `OPENCLAW_VERSION=2026.8.2`（网关和 actor 用同一个 digest） | 快照从 339 MB 降到 **69 MB**；下载唤醒 15.4 → 7.2 s；本地唤醒 2.0 → 0.3 s；checkpoint 7.3 → 0.3 s（见 14.3） |
+| 6 | **Filestore 只放用户文件** | OpenClaw 工作区留在 Substrate durable dir，用户文件放 Filestore 卷并软链接为 `files/` | 绕开 2026.11 的硬链接要求；用户文件不进快照，快照保持小 |
+
+#### B. 容量与缓存：唤醒时有 Worker、有节点、有本地缓存
+
+| # | 优化 | 做法 | 效果 |
+|---|---|---|---|
+| 7 | **Worker 数少于用户数** | 空闲 30 s 自动挂起并让出 Worker | 3 个 Worker 即可服务数十个注册用户；唤醒时更容易有空闲 Worker |
+| 8 | **自定义扩缩容控制器**（控制台内置，见 11.4） | 目标 Worker 数 = active + waiting + spare，限制在 min..max；缩容冷却 180 s，每次缩 1 个 | 并发上升后 1 s 内扩容；缩容平滑、不抖动 |
+| 9 | **GKE Standby CapacityBuffer**（NAP + ComputeClass，见 11.3） | 预留已初始化并**挂起**的节点 | 需要时约 30 s 恢复，比新建节点（2–3 分钟）快得多；挂起期间不收计算费用 |
+| 10 | **Active CapacityBuffer**（可选） | 预留**运行中**的空闲容量 | 新 Worker 立即调度（按运行节点计费） |
+| 11 | **新节点预热**（warmup actor） | 控制器在新 Worker 节点上跑一个 `warmup-*` 临时沙箱，让 atelet 先拉取并解压镜像、缓存 golden 快照 | 首个用户不再承担约 45 s 的镜像解压；预热后该节点唤醒约 2 s |
+| 12 | **Worker 规格对齐节点** | Worker request 500m / 3.5Gi、CPU limit 4，一台 n2d-standard-8 放 7 个 | 装箱率高，一份 buffer 正好对应一个 Worker；每台节点 Worker 多，唤醒更容易命中节点本地快照 |
+| 13 | 可选：`AUTOSCALE_SPARE=2` | 多保留一个常驻空闲 Worker | 新用户在扩容瞬间也不用等节点 |
+
+#### C. 请求链路
+
+| # | 优化 | 做法 | 效果 |
+|---|---|---|---|
+| 14 | **router 请求等待时间 5 s → 180 s** | `atenet-router --parked-request-budget=180s`（见 6.2） | 冷节点恢复约 47 s 时请求不再返回 504 |
+| 15 | 评估过 GKE Image Streaming（**未采用**） | — | 对沙箱无效：atelet 自带镜像缓存，不经过 containerd，只对普通 Pod 镜像有用；节点预热（第 11 条）才是有效手段 |
+
+> [!WARNING]
+> 第 14 条是直接修改 `atenet-router` Deployment 的补丁。**任何 `ate-setup deploy`（包括 Substrate 升级时的 `deploy atenet` / `deploy ate-system`）都会覆盖它**，之后必须按 6.2 重新打一次，并用下面的命令确认：
+>
+> ```bash
+> kubectl -n ate-system get deploy atenet-router \
+>   -o jsonpath='{.spec.template.spec.containers[0].args}' | tr ',' '\n' | grep parked-request-budget
+> ```
+
+### 14.2 唤醒时延分析（与上游 WhatsApp demo 对比）
+
+POC 早期（OpenClaw 2026.11）发现，上游 WhatsApp demo（Substrate release-0.1 + OpenClaw 2026.8.2）的唤醒明显更快。用 atelet 的 `Restore timing breakdown` 日志和 GCS 中的快照对象逐项对比：
+
+| 指标 | WhatsApp demo | 本方案（2026.11） |
+|---|---|---|
+| 内存快照（`pages.img.zstd`） | 74–95 MB | 约 320–340 MB |
+| 从 GCS 下载的唤醒 | 2.5–3.7 s | 13–17 s（其中下载 11–15 s） |
+| 命中节点本地快照的唤醒 | — | 1.4–1.7 s |
+
+| 实验 | 结果 | 结论 |
+|---|---|---|
+| Worker 节点 n2d-standard-4 → n2d-standard-8，Worker CPU limit 2 → 4 | 下载耗时没有改善（11.7–15.2 s 对比 12.3 s） | 瓶颈不在节点网络或 CPU，而在快照大小 |
+| 限制 V8 堆 `NODE_OPTIONS=--max-old-space-size=768` | 快照 348.6 MB 对比 338.9 MB，基本无变化 | 快照大不是 JS 堆膨胀造成的 |
+| 抓取新 actor 第一轮的日志 | 恢复约 6 s，之后约 30 s 在加载插件 SDK、工具 schema 和 embedded agent；`post-ready.startup-maintenance` 在 ready **之后**才开始 | **根因**：2026.11 的 `/readyz` 通过得太早，agent 运行时要等第一条消息才懒加载；golden 抓在懒加载之前，每个新用户首轮都要补一次初始化，进程内存也从 181 MB 涨到约 339 MB |
+
+据此做了 14.1 的第 3 条（预热 golden）和第 4 条（精简插件）。剩下约 320 MB 是 2026.11 运行时本身的开销，所以最终改用更轻的 2026.8.2（14.3）。在快照大小不变的前提下，提高节点本地快照的命中率（更大的节点、减少节点抖动、节点预热）比换机型更有效。
+
+### 14.3 切换到 OpenClaw 2026.8.2
+
+同一集群、同一模板配置下对比：
+
+| 指标 | 2026.11.2 | 2026.8.2 |
+|---|---|---|
+| 内存快照 `pages.img.zstd` | ~339 MB | **69.4 MB** |
+| 从 GCS 下载唤醒（含 Filestore 挂载 3.1 s） | 15.4 s（下载 12.9 s） | **7.2 s**（下载 3.6 s） |
+| 节点本地唤醒 | 2.0 s（+ 挂载 3.1 s） | **0.3 s**（+ 挂载 3.1 s） |
+| Checkpoint + 上传 | 7.3 s + 2.6 s | **0.3 s + 1.2 s** |
+| golden 生成 | 3–5 分钟 | 1.5–3 分钟 |
+| Churn 10 / 90 s（Worker 3→9） | 14 个周期，checkpoint 平均 36.8 s | **46 个周期**，checkpoint 平均 13.1 s，0 错误 |
+
+2026.8.2 不需要硬链接（没有 atomic bootstrap publication），所需的插件钩子（`reply_dispatch`、`registerAcpRuntimeBackend`）都已具备。切换后剩下的主要开销是 Filestore 卷的挂载/卸载（各约 3.1 s）。
+
+### 14.4 可观测与演示工具
+
+| 工具 | 用途 |
+|---|---|
+| **按 Actor 的生命周期视图**（atelet 耗时分解） | 定位每次唤醒 / 挂起慢在哪个阶段（下载、解压、恢复、挂载） |
+| **Churn 压测**（触发扩容，结束自动删除） | 直观展示多路复用、背压和弹性扩容 |
+| **控制台**：实例分页（每页 5 个，RUNNING 排前）、实时请求路径图 | 实例多时也方便定位活跃用户 |
+
+### 14.5 问题与修复记录
+
+POC 过程中遇到的错误、根因和最终方案（均已内置于代码包）。唤醒提速相关的配置见 14.1，这里不重复。
+
+| # | 问题 / 现象 | 根因 | 方案 |
 |---|---|---|---|
 | 1 | 智能体无法访问 Gemini，DNS 也解析失败 | Substrate v1.0 默认拒绝沙箱的所有出网 | 插件创建 actor 后立即下发**单 actor 出网策略**（TLS 透传 `generativelanguage.googleapis.com:443`） |
 | 2 | 网关直连 actor 失败 | router 只接受 SPIFFE mTLS | 网关 Pod 加 **Envoy sidecar**，使用 Substrate 签发的证书发起 mTLS；把网关和控制台 SA 加入 `--ingress-allowed-spiffe-ids` |
 | 3 | golden 快照崩溃：`runsc checkpoint exit 128 / no checkpointable filesystems` | 沙箱内去掉了 capabilities，root 没有 `DAC_OVERRIDE`，读取 node 用户的文件时报 EACCES | actor 镜像改为 **`USER 1000`** 运行 |
-| 4 | 新用户第一条消息返回 503 | golden 快照抓在 OpenClaw 启动到一半的时候（默认只预热 20s，而 gVisor 中冷启动约 240s） | ActorTemplate 加 **`wakeupProbe: /readyz`，超时 900s** |
+| 4 | 新用户第一条消息返回 503 | golden 快照抓在 OpenClaw 启动到一半的时候（默认只预热 20 s，而 gVisor 中冷启动约 240 s） | 模板加 `wakeupProbe`，超时 900 s（14.1 第 2、3 条） |
 | 5 | 返回 403 `proxy_attribution_required` | OpenClaw 2026.11 要求代理请求带 `X-Forwarded-For` | Envoy 注入 `x-forwarded-for: <网关 Pod IP>`；actor 的 `trustedProxies` 设为 `169.254.0.0/16` |
 | 6 | 飞书插件安装失败 | `/tmp` emptyDir 权限 2777 且没有 sticky 位 | 去掉 tmp emptyDir，init 容器使用 `readOnlyRootFilesystem: false` 并自建临时目录 |
 | 7 | 未登记的飞书用户收到 “Couldn't sign in to the AI service” | OpenClaw ACP 绑定只匹配精确 peer id，通配符 `*` 不生效，消息落到了没有 Key 的网关主 agent | 插件在 `reply_dispatch` 中**自动路由兜底**：按私聊 SenderId / 群 ID 自动路由到独立 actor |
 | 8 | 群消息被丢弃 `groupPolicy=disabled` | 默认关闭群聊 | `groupPolicy: open` + `requireMention: true` + `groupSessionScope: group`，并在飞书开通 `im:message.group_at_msg:readonly` |
 | 9 | ActorTemplate 无法引用 K8s Secret | v1.0 的模板 env 不支持 `secretKeyRef` | 由 `deploy.sh` 渲染为字面值后创建，**渲染出的文件不落盘、不提交** |
 | 10 | 控制台删除 actor 后，该用户一直报 “⚠️ This model was not found” | 网关缓存了“actor 已存在”，router 对已删除的 actor 返回 404 | 插件遇到 404 时清除缓存，**从 golden 模板自动重建并重试一次**；空闲挂起器遇到 NotFound 时停止跟踪 |
-| 11 | 冷节点上的首个请求返回 504 | router 默认只让请求等待 5s（POC 中试过 90s 仍不够），而冷节点恢复需要约 47s | `atenet-router --parked-request-budget=180s`，并配合节点预热 |
-| 12 | 节点被回收后，用户收到 “The AI service is temporarily overloaded”，且记忆丢失 | 默认**异步挂起**，快照还在节点本地没上传，节点就被 GKE 回收；唤醒时找不到快照，actor 变为 `CRASHED`，router 返回 503 | 网关改用**同步挂起** `--mode=sync`，快照写入 GCS 后才算挂起完成 |
+| 11 | 冷节点上的首个请求返回 504 | router 默认只让请求等待 5 s（POC 中试过 90 s 仍不够），而冷节点恢复需要约 47 s | `--parked-request-budget=180s` 并配合节点预热（14.1 第 11、14 条） |
+| 12 | 节点被回收后，用户收到 “The AI service is temporarily overloaded”，且记忆丢失 | 默认**异步挂起**，快照还在节点本地没上传，节点就被 GKE 回收；唤醒时找不到快照，actor 变为 `CRASHED`，router 返回 503 | 网关改用**同步挂起** `--mode=sync`，快照写入 GCS 后才算挂起完成（见 11.5） |
 | 13 | actor 运行中 Worker 被删除，之后一直报 503 | actor 进入 `CRASHED`，没有任何组件处理 | 网关收到 503 时先确认状态是 `CRASHED`，再自动 `RevertActor` 到最后一个已上传的快照，然后重发消息；空闲挂起器遇到 `CRASHED` 时停止重试 |
-| 14 | 网关运行约一天后，所有用户都秒回 “The AI service is temporarily overloaded”，沙箱根本没被唤醒 | 网关 Envoy sidecar 访问 router 的客户端证书（podCertificate）有效期 24h，kubelet 轮换后 Envoy 的 `watched_directory` 没有加载新证书，仍用过期证书，mTLS 握手失败返回 503 | `router-proxy` 启动时记录时间戳，**livenessProbe** 发现证书文件比启动时间新就判失败，kubelet 只重启这个 sidecar（约 1s，网关和飞书连接不受影响） |
-
-### 14.2 性能与弹性
-
-| # | 优化 | 效果 |
-|---|---|---|
-| 14 | **内存级快照**（`SNAPSHOT_FIDELITY_MEMORY`） | 唤醒后进程直接续跑，不重启 OpenClaw，热节点唤醒 1.4–7s（冷启动约 240s） |
-| 15 | **Worker 数少于用户数**，空闲 30s 自动挂起并让出 Worker | 3 个 Worker 即可服务数十个注册用户，资源按并发计费 |
-| 16 | **自定义扩缩容控制器**（active + spare，冷却 180s） | 检测到并发上升后 1 秒内扩容；缩容平滑，不会来回抖动 |
-| 17 | **GKE Standby CapacityBuffer**（NAP + ComputeClass） | 预留节点挂起时不收计算费用，恢复约 30s，比新建节点（2–3 分钟）快得多 |
-| 18 | **新节点预热**（warmup actor） | 把首个用户承担的约 45s 镜像解压提前完成；预热后该节点唤醒约 2s |
-| 19 | Worker 规格对齐节点（request 500m / 3.5Gi，n2d-standard-8 放 7 个，Worker CPU limit 4） | 装箱率高，buffer 的一个“chunk”正好对应一个 Worker；每台节点放的 Worker 多，actor 唤醒时更容易命中节点本地快照 |
-| 20 | 评估过 GKE Image Streaming | **对沙箱无效**：atelet 自带镜像缓存，不走 containerd。仅对普通 Pod 镜像有用 |
-| 21 | 可选：`AUTOSCALE_SPARE=2` | 新用户在扩容瞬间不再等待节点（代价是多一个常驻空闲 Worker） |
-| 22 | **预热 golden**（entrypoint 本地预热 + wakeupProbe 8079） | 新用户首轮从约 49s 降到约 12s（见 14.3） |
-| 23 | **精简 actor 插件**（`plugins.allow`） | 运行时加载的插件从 14 个降到 1 个，快照小约 6%（见 14.3） |
-| 24 | **控制台**：实例分页（每页 5 个，RUNNING 排前）、实时请求路径图 | 实例多时也方便定位活跃用户 |
-| 25 | **OpenClaw 2026.8.2**（`OPENCLAW_VERSION`） | 快照 339 → 69 MB；下载唤醒 15.4 → 7.2s；checkpoint 7.3 → 0.3s（见 14.4） |
-| 26 | **Filestore 只存用户文件**（`files/` → `/home/node/files`） | 绕开 OpenClaw 2026.11 的硬链接要求；用户文件独立于快照持久化 |
-| 27 | **Churn 压测**（触发扩容，结束自动删除） | 直观展示多路复用、背压和弹性扩容 |
-| 28 | **按 Actor 的生命周期视图**（atelet 耗时分解） | 定位每次唤醒/挂起的瓶颈 |
-
-### 14.3 唤醒时延分析（与上游 WhatsApp demo 对比）
-
-POC 中发现，上游 WhatsApp demo（Substrate release-0.1 + OpenClaw 2026.8.2）的唤醒明显比本方案快。用 atelet 的 `Restore timing breakdown` 日志和 GCS 中的快照对象逐项对比后，结论如下：
-
-| 指标 | WhatsApp demo | 本方案 |
-|---|---|---|
-| 内存快照（`pages.img.zstd`） | 74–95 MB | 约 320–340 MB |
-| 从 GCS 下载的唤醒 | 2.5–3.7s | 13–17s（其中下载 11–15s） |
-| 命中节点本地快照的唤醒 | — | 1.4–1.7s |
-
-| 实验 | 结果 | 结论 |
-|---|---|---|
-| Worker 节点 n2d-standard-4 → n2d-standard-8，Worker CPU limit 2 → 4 | 下载耗时没有改善（11.7–15.2s 对比 12.3s） | 瓶颈不在节点网络或 CPU，而在快照大小 |
-| 限制 V8 堆 `NODE_OPTIONS=--max-old-space-size=768` | 快照 348.6 MB 对比 338.9 MB，基本无变化 | 快照大不是 JS 堆膨胀造成的 |
-| 抓取新 actor 第一轮的日志 | 恢复约 6s，之后有约 30s 在加载插件 SDK、工具 schema 和 embedded agent；`post-ready.startup-maintenance` 在 ready **之后**才开始 | **根因**：OpenClaw 2026.11 的 `/readyz` 通过得太早，agent 运行时要等第一条消息才懒加载；golden 抓在懒加载之前，每个新用户首轮都要补一次初始化，进程内存也从 181 MB 涨到约 339 MB |
-
-据此做了两项优化（代码包已内置）：
-
-- **A. 预热 golden**（`build/actor/entrypoint.sh`）：OpenClaw 启动、`/readyz` 通过后，先在沙箱内对 `127.0.0.1:80` 发一次本地对话。golden 没有出网权限，所以模型调用会很快失败，但调用前的初始化已经完成。之后才打开 8079 端口，wakeupProbe 看的就是这个端口。**效果：新用户首轮从约 49s 降到约 12s。**
-- **B. 精简插件**（`build/actor/openclaw.json`）：OpenClaw 2026.11 默认启用 41 个插件，运行时实际加载 14 个（浏览器、canvas、computer-use、TTS、多个模型提供商等）。设置 `plugins.allow: ["google", "memory-core", "web-readability"]` 后，运行时只加载 1 个。**效果：快照小约 6%（338.9 → 319.5 MB），挂起从 17.9s 降到 15.9s。**
-
-> [!NOTE]
-> 剩下约 320 MB 是 OpenClaw 2026.11 运行时本身的开销。如果要把从 GCS 下载的唤醒压到 3 秒左右（WhatsApp demo 的水平），需要换用更轻的 OpenClaw 版本（例如 2026.8.x）。在当前版本下，提高节点本地快照的命中率（更大的节点、减少节点抖动）比换机型更有效。
-
-### 14.4 切换到 OpenClaw 2026.8.2
-
-快照大小是 GCS 下载类唤醒的瓶颈（14.3），而 OpenClaw 2026.11 运行时本身约 320–340 MB。切换到上游 WhatsApp demo 使用的 2026.8.2 后（同一集群、同一模板配置）：
-
-| 指标 | 2026.11.2 | 2026.8.2 |
-|---|---|---|
-| 内存快照 `pages.img.zstd` | ~339 MB | **69.4 MB** |
-| 从 GCS 下载唤醒（含 Filestore 挂载 3.1s） | 15.4s（下载 12.9s） | **7.2s**（下载 3.6s） |
-| 节点本地唤醒 | 2.0s（+ 挂载 3.1s） | **0.3s**（+ 挂载 3.1s） |
-| Checkpoint + 上传 | 7.3s + 2.6s | **0.3s + 1.2s** |
-| golden 生成 | 3–5 分钟 | 1.5–3 分钟 |
-| Churn 10 / 90s（Worker 3→9） | 14 个周期，checkpoint 平均 36.8s | **46 个周期**，checkpoint 平均 13.1s，0 错误 |
-
-2026.8.2 不需要硬链接（没有 atomic bootstrap publication），所需的插件钩子（`reply_dispatch`、`registerAcpRuntimeBackend`）都已具备。切换后剩下的主要开销是 Filestore 卷的挂载/卸载（各约 3.1s）。
+| 14 | 网关运行约一天后，所有用户都秒回 “The AI service is temporarily overloaded”，沙箱根本没被唤醒 | 网关 Envoy sidecar 访问 router 的客户端证书（podCertificate）有效期 24 h，kubelet 轮换后 Envoy 的 `watched_directory` 没有加载新证书，仍用过期证书，mTLS 握手失败返回 503 | `router-proxy` 启动时记录时间戳，**livenessProbe** 发现证书文件比启动时间新就判失败，kubelet 只重启这个 sidecar（约 1 s，网关和飞书连接不受影响） |
+| 15 | Substrate 从 v1.0.0 升级到 v1.0.1 后，冷节点唤醒又开始偶发 504 | 升级流程里的 `ate-setup deploy atenet` 重新生成了 `atenet-router` Deployment，第 11 条的 `--parked-request-budget=180s` 补丁被覆盖，等待时间回到默认 5 s | 每次 `ate-setup deploy` 之后按 6.2 重新打补丁，并用 14.1 末尾的命令确认 |
+| 16 | 部署时飞书用户收到 `ACP error (ACP_TURN_FAILED): aborted` | 重启网关（`rollout restart deploy/openclaw-gateway`）时，正在进行的一轮对话被中断 | 用户重发即可，actor 本身不受影响（新网关会接管并按空闲挂起）。重启网关前先用 `kubectl ate get actors -A` 确认没有 `RUNNING` 的 actor |
 
 ---
 
@@ -805,7 +847,7 @@ POC 实测数据（gVisor，Gemini Flash 模型；Worker 节点起初为 n2d-sta
 | agent 说 `files/` 没有写权限 | Filestore 卷根目录属于 root，actor 以 uid 1000 运行 | Filestore 模式使用 `:demo-fs` 镜像（`RUN_AS_UID=0`），`deploy.sh` 自动选择 |
 | 回复 “The AI service is temporarily overloaded” | `kubectl ate get actors -a openclaw-demo` 查看是否为 `CRASHED` | actor 崩溃了。新版网关会自动 revert；也可以手动执行 `kubectl ate revert actor <name> -a openclaw-demo` |
 | 回复 “⚠️ This model was not found” | `kubectl ate get actors -a openclaw-demo` | actor 被删除了。确认网关已更新到包含 404 自愈的版本，用户再发一次即可 |
-| 504 / 等很久没回复 | `kubectl -n ate-system logs deploy/atenet-router` | 确认 `--parked-request-budget=180s`；查看是否有 Worker 空闲（`kubectl ate get workers`） |
+| 504 / 等很久没回复 | `kubectl -n ate-system logs deploy/atenet-router` | 确认 `--parked-request-budget=180s` 还在（`ate-setup deploy` / 升级后会丢失，见 6.2）；查看是否有 Worker 空闲（`kubectl ate get workers`） |
 | actor 卡在 RESUMING | `kubectl ate logs actor <name> -a openclaw-demo` | 使用 Filestore 时检查 VolumePool 实例状态和 NFS 挂载 |
 | 503 首次请求 | 查看模板的 `wakeupProbe` | 模板不可修改，需要新建模板（改名）后重新部署 |
 | CapacityBuffer 不生效（`NotTriggerScaleUp`） | `kubectl -n openclaw-workers get events --field-selector involvedObject.kind=CapacityBuffer` | 确认已开启 NAP，且 PodTemplate 和 WorkerPool 都选择了 ComputeClass |
@@ -892,17 +934,17 @@ openclaw-demo/
 | 文件 | 上游 | 本方案的修改 | 原因 |
 |---|---|---|---|
 | `idle-suspender.ts` | 空闲超时后调用挂起 | ① 增加 `onSuspendStart` / `onSuspendDone` 回调，记录挂起耗时供控制台“生命周期”面板使用；② actor 已删除（NotFound）或 `CRASHED` 时停止跟踪，不再反复重试 | 核心计时逻辑未改 |
-| `kubectl-ate-client.ts` | `kubectl-ate` 端口转发，release-0.1 的 `--template-ref` | ① 用网关 SA 的投射令牌 `--token-file` 鉴权；② 统一加 `--preview`（Filestore 外部卷是预览功能）；③ 创建 actor 后立即下发出网策略；④ 挂起改为 `--mode=sync`；⑤ 新增 `revertActor`（仅对 `CRASHED` 的 actor 回退）；⑥ 使用 v1.0 的 `--template` | v1.0 默认拒绝出网、默认异步挂起，见 11.5、14.1 |
-| `acp-runtime.ts` | 把对话转发给 actor | 收到 404 时清缓存、重建 actor 并重试一次；收到 503 时尝试 revert 并重试一次；接入 observer 上报对话事件 | 14.1 第 10、13 条 |
+| `kubectl-ate-client.ts` | `kubectl-ate` 端口转发，release-0.1 的 `--template-ref` | ① 用网关 SA 的投射令牌 `--token-file` 鉴权；② 统一加 `--preview`（Filestore 外部卷是预览功能）；③ 创建 actor 后立即下发出网策略；④ 挂起改为 `--mode=sync`；⑤ 新增 `revertActor`（仅对 `CRASHED` 的 actor 回退）；⑥ 使用 v1.0 的 `--template` | v1.0 默认拒绝出网、默认异步挂起，见 11.5、14.5 |
+| `acp-runtime.ts` | 把对话转发给 actor | 收到 404 时清缓存、重建 actor 并重试一次；收到 503 时尝试 revert 并重试一次；接入 observer 上报对话事件 | 14.5 第 10、13 条 |
 | `actor-provisioner.ts` | 幂等创建（singleflight + 缓存） | 新增 `forget()`（清除“已存在”缓存）和 `revert()` | 配合上面的自愈 |
 | `ateapi-client.ts` | 客户端接口 | 接口增加可选的 `revertActor` | |
-| `index.ts` | ACP 后端、只处理显式绑定的会话 | ① `reply_dispatch` **自动路由兜底**：未绑定的飞书私聊 / 群聊自动路由到各自的 actor（`autoRouteChannels`，默认 `feishu`）；② 网页模拟用户对话接口；③ 启动 observer 服务（端口 18790） | ACP 绑定只匹配精确 peer id，见 14.1 第 7 条 |
+| `index.ts` | ACP 后端、只处理显式绑定的会话 | ① `reply_dispatch` **自动路由兜底**：未绑定的飞书私聊 / 群聊自动路由到各自的 actor（`autoRouteChannels`，默认 `feishu`）；② 网页模拟用户对话接口；③ 启动 observer 服务（端口 18790） | ACP 绑定只匹配精确 peer id，见 14.5 第 7 条 |
 | `observer.ts` | 无 | 新增：会话、对话、挂起耗时的内存观测，供控制台读取 | |
 | `openclaw.plugin.json` | 插件配置 schema | 增加 `autoRouteChannels` 配置项 | |
 
 **镜像与部署**（上游没有或做法不同）
 
 - actor 镜像：预热 entrypoint（golden 快照包含已初始化的 agent 运行时）、`wakeup.mjs` 就绪探针、精简插件 `plugins.allow`、Gemini 联网搜索配置、Filestore 版 `RUN_AS_UID=0`。
-- 网关：新增 Envoy mTLS sidecar（v1.0 的 router 只接受 SPIFFE mTLS，见 14.1 第 2 条）及其证书轮换 livenessProbe（14.1 第 14 条）；飞书插件版本与 OpenClaw 版本自动对齐。
+- 网关：新增 Envoy mTLS sidecar（v1.0 的 router 只接受 SPIFFE mTLS，见 14.5 第 2 条）及其证书轮换 livenessProbe（14.5 第 14 条）；飞书插件版本与 OpenClaw 版本自动对齐。
 - 部署：`deploy.sh` 一键部署、Filestore VolumePool 与 CSI 修补、`atenet-router --parked-request-budget=180s`、ComputeClass + Standby / Active CapacityBuffer。
 - 控制台 `dashboard2/`：扩缩容控制器、节点预热、Churn 压测、生命周期视图、buffer 在线调整，均为本方案新增。
